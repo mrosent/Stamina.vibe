@@ -1,0 +1,20 @@
+{
+  "expo": {
+    "name": "Stamena Radar",
+    "slug": "stamena-radar",
+    "version": "1.0.0",
+    "orientation": "portrait",
+    "userInterfaceStyle": "dark",
+    "newArchEnabled": false,
+    "splash": {
+      "backgroundColor": "#0a0a0a"
+    },
+    "ios": {
+      "supportsTablet": true,
+      "bundleIdentifier": "com.stamena.radar"
+    },
+    "android": {
+      "package": "com.stamena.radar"
+    }
+  }
+}
