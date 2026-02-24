@@ -1,0 +1,12 @@
+diff --git a/node_modules/@expo/vector-icons/build/MaterialCommunityIcons.js b/node_modules/@expo/vector-icons/build/MaterialCommunityIcons.js
+index 1234567..abcdefg 100644
+--- a/node_modules/@expo/vector-icons/build/MaterialCommunityIcons.js
++++ b/node_modules/@expo/vector-icons/build/MaterialCommunityIcons.js
+@@ -1,6 +1,6 @@
+ 'use client';
+ import createIconSet from './createIconSet';
+-import font from './vendor/react-native-vector-icons/Fonts/MaterialCommunityIcons.ttf';
++const font = require('./vendor/react-native-vector-icons/Fonts/MaterialCommunityIcons.ttf');
+ import glyphMap from './vendor/react-native-vector-icons/glyphmaps/MaterialCommunityIcons.json';
+ export default createIconSet(glyphMap, 'material-community', font);
+ //# sourceMappingURL=MaterialCommunityIcons.js.map

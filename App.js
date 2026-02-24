@@ -2,20 +2,77 @@ import React, { useState, useEffect, useRef, useCallback } from 'react';
 import {
   StyleSheet,
   View,
-  TextInput,
   Text,
   useWindowDimensions,
   Animated,
   Easing,
   Pressable,
 } from 'react-native';
+import AsyncStorage from '@react-native-async-storage/async-storage';
 import Svg, { Circle, Line, Path } from 'react-native-svg';
+import { getLevelData, getMaxLevel } from './levels';
 
+const LEVEL_STORAGE_KEY = '@stamena/level';
 const RADAR_BG = '#5a5a5a';
 const SWEEP_COLOR = '#2a2a2a';
 const TRAIL_EDGE = '#2a2a2a';
+const MODE_COMPLETE_COLOR = '#D29E9F'; // From splash-icon (muted reddish-pink)
+const UP_NEXT_DURATION_SEC = 5;
+const UP_NEXT_SWEEP_SEC = 5; // One full revolution during Up Next
+function RadarBackground({ width, radarSize, completedModes = [], children }) {
+  const bgSize = width * 0.99;
+  const center = bgSize / 2;
+  const radius = bgSize / 2 - 2;
+  const radarRadius = radarSize / 2;
 
-// Interpolate between two hex colors. t from 0 to 1.
+  const sections = [];
+  for (let i = 0; i < 6; i++) {
+    const angle1 = (-90 + i * 60) * (Math.PI / 180);
+    const angle2 = (-90 + (i + 1) * 60) * (Math.PI / 180);
+    const x1 = center + radius * Math.cos(angle1);
+    const y1 = center + radius * Math.sin(angle1);
+    const x2 = center + radius * Math.cos(angle2);
+    const y2 = center + radius * Math.sin(angle2);
+    const pathD = `M ${center} ${center} L ${x1} ${y1} A ${radius} ${radius} 0 0 1 ${x2} ${y2} Z`;
+    const fill = completedModes.includes(i) ? MODE_COMPLETE_COLOR : RADAR_BG;
+    sections.push({ key: i, pathD, fill });
+  }
+
+  const dividers = [];
+  for (let i = 0; i < 6; i++) {
+    const angle = (-90 + i * 60) * (Math.PI / 180);
+    const x1 = center + radarRadius * Math.cos(angle);
+    const y1 = center + radarRadius * Math.sin(angle);
+    const x2 = center + radius * Math.cos(angle);
+    const y2 = center + radius * Math.sin(angle);
+    dividers.push({ key: `d${i}`, x1, y1, x2, y2 });
+  }
+
+  return (
+    <View style={[styles.radarBackgroundWrapper, { width: bgSize, height: bgSize }]}>
+      <Svg width={bgSize} height={bgSize} viewBox={`0 0 ${bgSize} ${bgSize}`} style={StyleSheet.absoluteFill}>
+        {sections.map(({ key, pathD, fill }) => (
+          <Path key={key} d={pathD} fill={fill} />
+        ))}
+        {dividers.map(({ key, x1, y1, x2, y2 }) => (
+          <Line key={key} x1={x1} y1={y1} x2={x2} y2={y2} stroke="#ffffff" strokeWidth={2} strokeLinecap="round" />
+        ))}
+        <Circle
+          cx={center}
+          cy={center}
+          r={radarRadius}
+          fill="none"
+          stroke="#ffffff"
+          strokeWidth={2}
+        />
+      </Svg>
+      <View style={[styles.radarForeground, { width: radarSize, height: radarSize }]}>
+        {children}
+      </View>
+    </View>
+  );
+}
+
 function lerpColor(hex1, hex2, t) {
   const r1 = parseInt(hex1.slice(1, 3), 16);
   const g1 = parseInt(hex1.slice(3, 5), 16);
@@ -29,13 +86,13 @@ function lerpColor(hex1, hex2, t) {
   return `rgb(${r},${g},${b})`;
 }
 
-function RadarDisplay({ sweepSeconds, size }) {
+function RadarDisplay({ sweepSeconds, size, overlayText, overlayCountdown }) {
   const rotation = useRef(new Animated.Value(0)).current;
   const loopRef = useRef(null);
   const [paused, setPaused] = useState(false);
   const pausedAtRef = useRef(0);
 
-  const durationMs = Math.max(1, sweepSeconds) * 1000;
+  const durationMs = Math.max(0.5, sweepSeconds) * 1000;
 
   const startLoop = useCallback(() => {
     if (loopRef.current) loopRef.current.stop();
@@ -92,8 +149,6 @@ function RadarDisplay({ sweepSeconds, size }) {
   const center = size / 2;
   const radius = size / 2 - 4;
 
-  // Conical gradient: color depends only on angle, consistent from center to edge.
-  // Sweep at -90° (top). Fade from dark to background over 360°.
   const WEDGE_COUNT = 72;
   const wedges = [];
   for (let i = 0; i < WEDGE_COUNT; i++) {
@@ -120,7 +175,6 @@ function RadarDisplay({ sweepSeconds, size }) {
           {wedges.map(({ key, pathD, color }) => (
             <Path key={key} d={pathD} fill={color} />
           ))}
-          {/* Sweep line */}
           <Line
             x1={center}
             y1={center}
@@ -132,94 +186,206 @@ function RadarDisplay({ sweepSeconds, size }) {
           />
         </Svg>
       </Animated.View>
+      {overlayText ? (
+        <View style={[styles.radarOverlay, { width: size, height: size }]} pointerEvents="none">
+          <Text style={styles.radarOverlayText}>{overlayText}</Text>
+          {overlayCountdown != null ? (
+            <Text style={styles.radarOverlayCountdown}>{overlayCountdown} seconds</Text>
+          ) : null}
+        </View>
+      ) : null}
     </Pressable>
   );
 }
 
 export default function App() {
-  const { width } = useWindowDimensions();
+  const { width, height } = useWindowDimensions();
   const radarSize = width * 0.8;
-  const [sweepSeconds, setSweepSeconds] = useState(3);
-  const [inputValue, setInputValue] = useState('3');
+
+  const [level, setLevel] = useState(1);
   const [showRadar, setShowRadar] = useState(false);
   const [countdown, setCountdown] = useState(null);
-  const countdownRef = useRef(null);
+  const [phase, setPhase] = useState('idle'); // idle | countdown | up_next | mode_active | mode_rest | finished
+  const [modeIndex, setModeIndex] = useState(0);
+  const [repeatIndex, setRepeatIndex] = useState(0);
+  const [sweepSeconds, setSweepSeconds] = useState(2);
+  const [overlayText, setOverlayText] = useState(null);
+  const [overlayCountdown, setOverlayCountdown] = useState(null);
+  const [statusMessage, setStatusMessage] = useState('');
+  const [levelData, setLevelData] = useState(null);
+  const [completedModes, setCompletedModes] = useState([]);
 
-  const handleSubmit = () => {
-    const parsed = parseInt(inputValue, 10);
-    if (!isNaN(parsed) && parsed > 0 && parsed <= 60) {
-      setSweepSeconds(parsed);
-    } else {
-      setInputValue(String(sweepSeconds));
-    }
+  const timerRef = useRef(null);
+  const upNextTimerRef = useRef(null);
+  const countdownIntervalRef = useRef(null);
+
+  useEffect(() => {
+    AsyncStorage.getItem(LEVEL_STORAGE_KEY).then((stored) => {
+      const val = stored ? parseInt(stored, 10) : 1;
+      setLevel(Math.max(1, Math.min(val, getMaxLevel())));
+    });
+  }, []);
+
+  const saveLevel = (l) => {
+    AsyncStorage.setItem(LEVEL_STORAGE_KEY, String(l));
   };
 
-  const handleStart = () => {
-    const parsed = parseInt(inputValue, 10);
-    const seconds = !isNaN(parsed) && parsed > 0 && parsed <= 60 ? parsed : 3;
-    setSweepSeconds(seconds);
-    setInputValue(String(seconds));
+  const startWorkout = () => {
+    const data = getLevelData(level);
+    setLevelData(data);
+    setModeIndex(0);
+    setRepeatIndex(0);
+    setCompletedModes([]);
+    setPhase('countdown');
     setCountdown(3);
   };
 
   useEffect(() => {
-    if (countdown === null) return;
+    if (phase !== 'countdown' || countdown === null) return;
     if (countdown === 0) {
       setShowRadar(true);
       setCountdown(null);
+      setPhase('mode_active');
+      setModeIndex(0);
+      setRepeatIndex(0);
       return;
     }
-    countdownRef.current = setTimeout(() => setCountdown((c) => c - 1), 1000);
-    return () => clearTimeout(countdownRef.current);
-  }, [countdown]);
+    timerRef.current = setTimeout(() => setCountdown((c) => c - 1), 1000);
+    return () => clearTimeout(timerRef.current);
+  }, [phase, countdown, levelData]);
+
+  useEffect(() => {
+    if (phase !== 'mode_active' && phase !== 'mode_rest') return;
+    if (!levelData) return;
+
+    const mode = levelData.modes[modeIndex];
+    if (!mode) return;
+
+    const isActive = phase === 'mode_active';
+    const durationSec = isActive ? mode.activeSec : mode.restSec;
+    setSweepSeconds(durationSec);
+    setOverlayText(isActive ? mode.lineLabel : 'Rest');
+    setOverlayCountdown(durationSec);
+    setStatusMessage(`${mode.repeat - repeatIndex} ${mode.modeLabel} ${mode.lineLabel}`);
+
+    timerRef.current = setTimeout(() => {
+      if (isActive) {
+        setPhase('mode_rest');
+      } else {
+        if (repeatIndex + 1 >= mode.repeat) {
+          setCompletedModes((prev) => [...prev, modeIndex]);
+          if (modeIndex + 1 >= levelData.modes.length) {
+            setPhase('finished');
+            setOverlayText(null);
+            setOverlayCountdown(null);
+            return;
+          }
+          setPhase('up_next');
+          setSweepSeconds(UP_NEXT_SWEEP_SEC);
+          setOverlayCountdown(UP_NEXT_DURATION_SEC);
+          const nextMode = levelData.modes[modeIndex + 1];
+          setOverlayText(`Up Next: ${nextMode.repeat} ${nextMode.modeLabel} ${nextMode.lineLabel}`);
+          setStatusMessage('');
+          upNextTimerRef.current = setTimeout(() => {
+            setModeIndex((i) => i + 1);
+            setRepeatIndex(0);
+            setPhase('mode_active');
+          }, UP_NEXT_DURATION_SEC * 1000);
+        } else {
+          setRepeatIndex((r) => r + 1);
+          setPhase('mode_active');
+        }
+      }
+    }, durationSec * 1000);
+
+    return () => clearTimeout(timerRef.current);
+  }, [phase, modeIndex, repeatIndex, levelData]);
+
+  useEffect(() => {
+    if (overlayCountdown == null || overlayCountdown < 0) return;
+    countdownIntervalRef.current = setInterval(() => {
+      setOverlayCountdown((n) => (n <= 0 ? 0 : n - 1));
+    }, 1000);
+    return () => clearInterval(countdownIntervalRef.current);
+  }, [phase, modeIndex, repeatIndex]);
+
+  const handleFinished = () => {
+    setShowRadar(false);
+    setPhase('idle');
+    setOverlayText(null);
+    setOverlayCountdown(null);
+    setStatusMessage('');
+    setCompletedModes([]);
+  };
 
   return (
     <View style={styles.container}>
       {!showRadar ? (
         <View style={styles.startScreen}>
-          <View style={[styles.inputSection, styles.inputSectionCentered]}>
-            <Text style={styles.label}>Sweep revolution (seconds)</Text>
-            <TextInput
-              style={styles.input}
-              value={inputValue}
-              onChangeText={setInputValue}
-              keyboardType="number-pad"
-              placeholder="Enter seconds (1-60)"
-              placeholderTextColor="#666"
-              onSubmitEditing={handleSubmit}
-              onBlur={handleSubmit}
-              returnKeyType="done"
-              editable={countdown === null}
-            />
+          <Text style={styles.levelLabel}>Level {level}</Text>
+          <View style={styles.startScreenCenter}>
+            {countdown !== null ? (
+              <Text style={[styles.countdownText, { fontSize: Math.min(width, height) * 0.25 }]}>{countdown}</Text>
+            ) : phase === 'idle' ? (
+              <Pressable style={styles.startButton} onPress={startWorkout}>
+                <Text style={styles.startButtonText}>Start</Text>
+              </Pressable>
+            ) : null}
           </View>
-          {countdown === null ? (
-            <Pressable style={styles.startButton} onPress={handleStart}>
-              <Text style={styles.startButtonText}>Start</Text>
+          <View style={styles.bottomIcons}>
+            <Pressable style={styles.bottomIcon}>
+              <Text style={styles.bottomIconSymbol}>🏋️</Text>
+              <Text style={styles.bottomIconLabel}>Workout</Text>
             </Pressable>
-          ) : (
-            <Text style={styles.countdownText}>{countdown}</Text>
-          )}
+            <Pressable style={styles.bottomIcon}>
+              <Text style={styles.bottomIconSymbol}>⚙️</Text>
+              <Text style={styles.bottomIconLabel}>Settings</Text>
+            </Pressable>
+            <Pressable style={styles.bottomIcon}>
+              <Text style={styles.bottomIconSymbol}>📖</Text>
+              <Text style={styles.bottomIconLabel}>Instructions</Text>
+            </Pressable>
+          </View>
+        </View>
+      ) : phase === 'finished' ? (
+        <View style={styles.finishedScreen}>
+          <Text style={styles.finishedTitle}>Finished</Text>
+          <Pressable style={styles.startButton} onPress={handleFinished}>
+            <Text style={styles.startButtonText}>Done</Text>
+          </Pressable>
         </View>
       ) : (
-        <>
-          <View style={styles.radarWrapper}>
-            <RadarDisplay sweepSeconds={sweepSeconds} size={radarSize} />
+        <View style={styles.workoutScreen}>
+          <View style={styles.radarSection}>
+            <View style={styles.radarWrapper}>
+              <RadarBackground width={width} radarSize={radarSize} completedModes={completedModes}>
+                <RadarDisplay
+                  sweepSeconds={sweepSeconds}
+                  size={radarSize}
+                  overlayText={overlayText}
+                  overlayCountdown={overlayCountdown}
+                />
+              </RadarBackground>
+            </View>
+            {statusMessage ? (
+              <Text style={styles.statusMessage}>{statusMessage}</Text>
+            ) : null}
           </View>
-          <View style={styles.inputSection}>
-            <Text style={styles.label}>Sweep revolution (seconds)</Text>
-            <TextInput
-              style={styles.input}
-              value={inputValue}
-              onChangeText={setInputValue}
-              keyboardType="number-pad"
-              placeholder="Enter seconds (1-60)"
-              placeholderTextColor="#666"
-              onSubmitEditing={handleSubmit}
-              onBlur={handleSubmit}
-              returnKeyType="done"
-            />
+          <View style={styles.bottomIcons}>
+            <Pressable style={styles.bottomIcon}>
+              <Text style={styles.bottomIconSymbol}>🏋️</Text>
+              <Text style={styles.bottomIconLabel}>Workout</Text>
+            </Pressable>
+            <Pressable style={styles.bottomIcon}>
+              <Text style={styles.bottomIconSymbol}>⚙️</Text>
+              <Text style={styles.bottomIconLabel}>Settings</Text>
+            </Pressable>
+            <Pressable style={styles.bottomIcon}>
+              <Text style={styles.bottomIconSymbol}>📖</Text>
+              <Text style={styles.bottomIconLabel}>Instructions</Text>
+            </Pressable>
           </View>
-        </>
+        </View>
       )}
     </View>
   );
@@ -228,55 +394,94 @@ export default function App() {
 const styles = StyleSheet.create({
   container: {
     flex: 1,
-    backgroundColor: '#3a3a3a',
+    backgroundColor: '#ffffff',
     justifyContent: 'center',
     alignItems: 'center',
     paddingVertical: 24,
   },
   startScreen: {
     flex: 1,
+    justifyContent: 'space-between',
+    alignItems: 'center',
+    width: '100%',
+    paddingVertical: 24,
+  },
+  startScreenCenter: {
+    flex: 1,
     justifyContent: 'center',
     alignItems: 'center',
     width: '80%',
-    gap: 32,
+  },
+  levelLabel: {
+    fontSize: 24,
+    fontWeight: '600',
+    color: '#333',
+  },
+  workoutScreen: {
+    flex: 1,
+    justifyContent: 'space-between',
+    alignItems: 'center',
+    width: '100%',
+    paddingVertical: 24,
+  },
+  radarSection: {
+    flex: 1,
+    justifyContent: 'center',
+    alignItems: 'center',
+    width: '100%',
   },
   radarWrapper: {
-    flex: 1,
+    justifyContent: 'center',
+    alignItems: 'center',
+  },
+  radarBackgroundWrapper: {
+    justifyContent: 'center',
+    alignItems: 'center',
+    position: 'relative',
+  },
+  radarForeground: {
+    position: 'absolute',
     justifyContent: 'center',
     alignItems: 'center',
   },
   radarContainer: {
     justifyContent: 'center',
     alignItems: 'center',
+    position: 'relative',
   },
-  inputSection: {
-    width: '80%',
-    paddingBottom: 48,
-    gap: 8,
+  radarOverlay: {
+    position: 'absolute',
+    top: 0,
+    left: 0,
+    justifyContent: 'center',
+    alignItems: 'center',
   },
-  inputSectionCentered: {
-    width: '100%',
-    paddingBottom: 0,
+  radarOverlayText: {
+    color: '#ffffff',
+    fontSize: 32,
+    fontWeight: '700',
+    textShadowColor: 'rgba(0,0,0,0.8)',
+    textShadowOffset: { width: 1, height: 1 },
+    textShadowRadius: 4,
   },
-  label: {
-    color: '#888',
-    fontSize: 14,
-    fontWeight: '500',
-  },
-  input: {
-    backgroundColor: '#4a4a4a',
-    borderWidth: 1,
-    borderColor: '#666',
-    borderRadius: 8,
-    color: '#fff',
+  radarOverlayCountdown: {
+    color: '#ffffff',
     fontSize: 18,
-    paddingHorizontal: 16,
-    paddingVertical: 12,
+    fontWeight: '500',
+    marginTop: 8,
+    textShadowColor: 'rgba(0,0,0,0.8)',
+    textShadowOffset: { width: 1, height: 1 },
+    textShadowRadius: 4,
+  },
+  statusMessage: {
+    fontSize: 27,
+    color: '#333',
+    marginTop: 16,
+    paddingHorizontal: 24,
+    textAlign: 'center',
   },
   startButton: {
-    backgroundColor: '#4a4a4a',
-    borderWidth: 1,
-    borderColor: '#666',
+    backgroundColor: '#333',
     borderRadius: 8,
     paddingHorizontal: 48,
     paddingVertical: 16,
@@ -287,8 +492,40 @@ const styles = StyleSheet.create({
     fontWeight: '600',
   },
   countdownText: {
-    color: '#fff',
-    fontSize: 72,
+    color: '#333',
     fontWeight: '300',
+  },
+  finishedScreen: {
+    flex: 1,
+    justifyContent: 'center',
+    alignItems: 'center',
+    gap: 32,
+  },
+  finishedTitle: {
+    fontSize: 36,
+    fontWeight: '700',
+    color: '#333',
+  },
+  bottomIcons: {
+    flexDirection: 'row',
+    justifyContent: 'space-around',
+    alignItems: 'center',
+    width: '100%',
+    paddingHorizontal: 24,
+    gap: 16,
+  },
+  bottomIcon: {
+    flex: 1,
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingVertical: 12,
+  },
+  bottomIconSymbol: {
+    fontSize: 28,
+  },
+  bottomIconLabel: {
+    fontSize: 12,
+    color: '#555',
+    marginTop: 4,
   },
 });
