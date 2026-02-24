@@ -7,16 +7,28 @@ import {
   Animated,
   Easing,
   Pressable,
+  ScrollView,
 } from 'react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import Svg, { Circle, Line, Path } from 'react-native-svg';
+import Markdown from 'react-native-markdown-display';
 import { getLevelData, getMaxLevel } from './levels';
+import { instructionMarkdown } from './instruction';
 
 const LEVEL_STORAGE_KEY = '@stamena/level';
+
+const markdownStyles = {
+  body: { color: '#333', fontSize: 16, lineHeight: 24 },
+  heading1: { fontSize: 28, fontWeight: '700', color: '#333', marginTop: 24, marginBottom: 12 },
+  heading2: { fontSize: 22, fontWeight: '600', color: '#333', marginTop: 20, marginBottom: 8 },
+  paragraph: { marginBottom: 12 },
+  list_item: { marginBottom: 6 },
+  strong: { fontWeight: '700' },
+};
 const RADAR_BG = '#5a5a5a';
 const SWEEP_COLOR = '#2a2a2a';
 const TRAIL_EDGE = '#2a2a2a';
-const MODE_COMPLETE_COLOR = '#D29E9F'; // From splash-icon (muted reddish-pink)
+const MODE_COMPLETE_COLOR = '#22c55e'; // Green
 const UP_NEXT_DURATION_SEC = 5;
 const UP_NEXT_SWEEP_SEC = 5; // One full revolution during Up Next
 function RadarBackground({ width, radarSize, completedModes = [], children }) {
@@ -86,7 +98,7 @@ function lerpColor(hex1, hex2, t) {
   return `rgb(${r},${g},${b})`;
 }
 
-function RadarDisplay({ sweepSeconds, size, overlayText, overlayCountdown }) {
+function RadarDisplay({ sweepSeconds, size, overlayText, overlayCountdown, onPauseChange }) {
   const rotation = useRef(new Animated.Value(0)).current;
   const loopRef = useRef(null);
   const [paused, setPaused] = useState(false);
@@ -122,6 +134,7 @@ function RadarDisplay({ sweepSeconds, size, overlayText, overlayCountdown }) {
       if (remaining <= 0) {
         rotation.setValue(0);
         setPaused(false);
+        onPauseChange?.(false);
         return;
       }
       Animated.timing(rotation, {
@@ -132,11 +145,13 @@ function RadarDisplay({ sweepSeconds, size, overlayText, overlayCountdown }) {
       }).start(() => {
         rotation.setValue(0);
         setPaused(false);
+        onPauseChange?.(false);
       });
     } else {
       rotation.stopAnimation((value) => {
         pausedAtRef.current = value;
         setPaused(true);
+        onPauseChange?.(true);
       });
     }
   };
@@ -214,10 +229,15 @@ export default function App() {
   const [statusMessage, setStatusMessage] = useState('');
   const [levelData, setLevelData] = useState(null);
   const [completedModes, setCompletedModes] = useState([]);
+  const [screen, setScreen] = useState('main'); // main | settings | instructions
+  const [paused, setPaused] = useState(false);
 
   const timerRef = useRef(null);
   const upNextTimerRef = useRef(null);
   const countdownIntervalRef = useRef(null);
+  const wasPausedRef = useRef(false);
+  const overlayCountdownRef = useRef(overlayCountdown);
+  overlayCountdownRef.current = overlayCountdown;
 
   useEffect(() => {
     AsyncStorage.getItem(LEVEL_STORAGE_KEY).then((stored) => {
@@ -238,6 +258,7 @@ export default function App() {
     setCompletedModes([]);
     setPhase('countdown');
     setCountdown(3);
+    setPaused(false);
   };
 
   useEffect(() => {
@@ -248,6 +269,7 @@ export default function App() {
       setPhase('mode_active');
       setModeIndex(0);
       setRepeatIndex(0);
+      setPaused(false);
       return;
     }
     timerRef.current = setTimeout(() => setCountdown((c) => c - 1), 1000);
@@ -257,16 +279,27 @@ export default function App() {
   useEffect(() => {
     if (phase !== 'mode_active' && phase !== 'mode_rest') return;
     if (!levelData) return;
+    if (paused) {
+      wasPausedRef.current = true;
+      return () => clearTimeout(timerRef.current);
+    }
 
     const mode = levelData.modes[modeIndex];
     if (!mode) return;
 
     const isActive = phase === 'mode_active';
     const durationSec = isActive ? mode.activeSec : mode.restSec;
-    setSweepSeconds(durationSec);
-    setOverlayText(isActive ? mode.lineLabel : 'Rest');
-    setOverlayCountdown(durationSec);
-    setStatusMessage(`${mode.repeat - repeatIndex} ${mode.modeLabel} ${mode.lineLabel}`);
+    const isResuming = wasPausedRef.current;
+
+    if (!isResuming) {
+      setSweepSeconds(durationSec);
+      setOverlayText(isActive ? mode.lineLabel : 'Rest');
+      setOverlayCountdown(durationSec);
+      setStatusMessage(`${mode.repeat - repeatIndex} ${mode.modeLabel} ${mode.lineLabel}`);
+    }
+    wasPausedRef.current = false;
+
+    const delayMs = isResuming ? Math.max(0, overlayCountdownRef.current ?? 0) * 1000 : durationSec * 1000;
 
     timerRef.current = setTimeout(() => {
       if (isActive) {
@@ -286,28 +319,34 @@ export default function App() {
           const nextMode = levelData.modes[modeIndex + 1];
           setOverlayText(`Up Next: ${nextMode.repeat} ${nextMode.modeLabel} ${nextMode.lineLabel}`);
           setStatusMessage('');
-          upNextTimerRef.current = setTimeout(() => {
-            setModeIndex((i) => i + 1);
-            setRepeatIndex(0);
-            setPhase('mode_active');
-          }, UP_NEXT_DURATION_SEC * 1000);
         } else {
           setRepeatIndex((r) => r + 1);
           setPhase('mode_active');
         }
       }
-    }, durationSec * 1000);
+    }, delayMs);
 
     return () => clearTimeout(timerRef.current);
-  }, [phase, modeIndex, repeatIndex, levelData]);
+  }, [phase, modeIndex, repeatIndex, levelData, paused]);
 
   useEffect(() => {
-    if (overlayCountdown == null || overlayCountdown < 0) return;
+    if (phase !== 'up_next' || paused) return () => clearTimeout(upNextTimerRef.current);
+    const delayMs = Math.max(0, overlayCountdownRef.current ?? UP_NEXT_DURATION_SEC) * 1000;
+    upNextTimerRef.current = setTimeout(() => {
+      setModeIndex((i) => i + 1);
+      setRepeatIndex(0);
+      setPhase('mode_active');
+    }, delayMs);
+    return () => clearTimeout(upNextTimerRef.current);
+  }, [phase, paused]);
+
+  useEffect(() => {
+    if (overlayCountdown == null || overlayCountdown < 0 || paused) return;
     countdownIntervalRef.current = setInterval(() => {
       setOverlayCountdown((n) => (n <= 0 ? 0 : n - 1));
     }, 1000);
     return () => clearInterval(countdownIntervalRef.current);
-  }, [phase, modeIndex, repeatIndex]);
+  }, [phase, modeIndex, repeatIndex, paused]);
 
   const handleFinished = () => {
     setShowRadar(false);
@@ -316,7 +355,80 @@ export default function App() {
     setOverlayCountdown(null);
     setStatusMessage('');
     setCompletedModes([]);
+    setPaused(false);
   };
+
+  const handleWorkoutPress = () => setScreen('main');
+  const handleSettingsPress = () => setScreen('settings');
+  const handleInstructionsPress = () => setScreen('instructions');
+
+  const bottomIcons = (
+    <View style={styles.bottomIcons}>
+      <Pressable style={styles.bottomIcon} onPress={handleWorkoutPress}>
+        <Text style={styles.bottomIconSymbol}>🏋️</Text>
+        <Text style={styles.bottomIconLabel}>Workout</Text>
+      </Pressable>
+      <Pressable style={styles.bottomIcon} onPress={handleSettingsPress}>
+        <Text style={styles.bottomIconSymbol}>⚙️</Text>
+        <Text style={styles.bottomIconLabel}>Settings</Text>
+      </Pressable>
+      <Pressable style={styles.bottomIcon} onPress={handleInstructionsPress}>
+        <Text style={styles.bottomIconSymbol}>📖</Text>
+        <Text style={styles.bottomIconLabel}>Instructions</Text>
+      </Pressable>
+    </View>
+  );
+
+  if (screen === 'settings') {
+    return (
+      <View style={styles.container}>
+        <View style={styles.settingsScreen}>
+          <Text style={styles.settingsTitle}>Settings</Text>
+          <View style={styles.settingsRow}>
+            <Text style={styles.settingsLabel}>Level</Text>
+            <View style={styles.levelButtons}>
+              {Array.from({ length: getMaxLevel() }, (_, i) => i + 1).map((l) => (
+                <Pressable
+                  key={l}
+                  style={[styles.levelButton, level === l && styles.levelButtonActive]}
+                  onPress={() => {
+                    setLevel(l);
+                    saveLevel(l);
+                  }}
+                >
+                  <Text style={[styles.levelButtonText, level === l && styles.levelButtonTextActive]}>{l}</Text>
+                </Pressable>
+              ))}
+            </View>
+          </View>
+          <Pressable style={styles.backButton} onPress={() => setScreen('main')}>
+            <Text style={styles.backButtonText}>Back</Text>
+          </Pressable>
+        </View>
+        {bottomIcons}
+      </View>
+    );
+  }
+
+  if (screen === 'instructions') {
+    return (
+      <View style={styles.container}>
+        <View style={styles.instructionsScreen}>
+          <ScrollView
+            style={styles.instructionsScroll}
+            contentContainerStyle={styles.instructionsContent}
+            showsVerticalScrollIndicator={true}
+          >
+            <Markdown style={markdownStyles}>{instructionMarkdown}</Markdown>
+          </ScrollView>
+          <Pressable style={styles.backButton} onPress={() => setScreen('main')}>
+            <Text style={styles.backButtonText}>Back</Text>
+          </Pressable>
+        </View>
+        {bottomIcons}
+      </View>
+    );
+  }
 
   return (
     <View style={styles.container}>
@@ -332,20 +444,7 @@ export default function App() {
               </Pressable>
             ) : null}
           </View>
-          <View style={styles.bottomIcons}>
-            <Pressable style={styles.bottomIcon}>
-              <Text style={styles.bottomIconSymbol}>🏋️</Text>
-              <Text style={styles.bottomIconLabel}>Workout</Text>
-            </Pressable>
-            <Pressable style={styles.bottomIcon}>
-              <Text style={styles.bottomIconSymbol}>⚙️</Text>
-              <Text style={styles.bottomIconLabel}>Settings</Text>
-            </Pressable>
-            <Pressable style={styles.bottomIcon}>
-              <Text style={styles.bottomIconSymbol}>📖</Text>
-              <Text style={styles.bottomIconLabel}>Instructions</Text>
-            </Pressable>
-          </View>
+          {bottomIcons}
         </View>
       ) : phase === 'finished' ? (
         <View style={styles.finishedScreen}>
@@ -364,6 +463,7 @@ export default function App() {
                   size={radarSize}
                   overlayText={overlayText}
                   overlayCountdown={overlayCountdown}
+                  onPauseChange={setPaused}
                 />
               </RadarBackground>
             </View>
@@ -371,20 +471,7 @@ export default function App() {
               <Text style={styles.statusMessage}>{statusMessage}</Text>
             ) : null}
           </View>
-          <View style={styles.bottomIcons}>
-            <Pressable style={styles.bottomIcon}>
-              <Text style={styles.bottomIconSymbol}>🏋️</Text>
-              <Text style={styles.bottomIconLabel}>Workout</Text>
-            </Pressable>
-            <Pressable style={styles.bottomIcon}>
-              <Text style={styles.bottomIconSymbol}>⚙️</Text>
-              <Text style={styles.bottomIconLabel}>Settings</Text>
-            </Pressable>
-            <Pressable style={styles.bottomIcon}>
-              <Text style={styles.bottomIconSymbol}>📖</Text>
-              <Text style={styles.bottomIconLabel}>Instructions</Text>
-            </Pressable>
-          </View>
+          {bottomIcons}
         </View>
       )}
     </View>
@@ -527,5 +614,73 @@ const styles = StyleSheet.create({
     fontSize: 12,
     color: '#555',
     marginTop: 4,
+  },
+  settingsScreen: {
+    flex: 1,
+    paddingHorizontal: 24,
+    paddingTop: 24,
+    alignItems: 'center',
+  },
+  settingsTitle: {
+    fontSize: 28,
+    fontWeight: '700',
+    color: '#333',
+    marginBottom: 32,
+  },
+  settingsRow: {
+    width: '100%',
+    marginBottom: 24,
+  },
+  settingsLabel: {
+    fontSize: 18,
+    fontWeight: '600',
+    color: '#333',
+    marginBottom: 12,
+  },
+  levelButtons: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: 12,
+  },
+  levelButton: {
+    paddingHorizontal: 20,
+    paddingVertical: 12,
+    borderRadius: 8,
+    backgroundColor: '#eee',
+  },
+  levelButtonActive: {
+    backgroundColor: '#333',
+  },
+  levelButtonText: {
+    fontSize: 18,
+    fontWeight: '600',
+    color: '#333',
+  },
+  levelButtonTextActive: {
+    color: '#fff',
+  },
+  backButton: {
+    marginTop: 24,
+    paddingHorizontal: 24,
+    paddingVertical: 12,
+    borderRadius: 8,
+    backgroundColor: '#333',
+  },
+  backButtonText: {
+    color: '#fff',
+    fontSize: 16,
+    fontWeight: '600',
+  },
+  instructionsScreen: {
+    flex: 1,
+    paddingHorizontal: 24,
+    paddingTop: 24,
+  },
+  instructionsScroll: {
+    flex: 1,
+  },
+  instructionsContent: {
+    flexGrow: 1,
+    paddingBottom: 24,
   },
 });
